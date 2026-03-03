@@ -3,8 +3,25 @@
 ## 说明
 - 本文档把论文核心模块对应到源码中的关键函数，并直接贴出函数完整代码（不使用省略写法）。
 - 对照基于 `2503.08749v1` 与当前仓库 `SDALR-main`。
+- 阅读建议：每一节先看“论文内容速览”，再看“完整代码”，最后看“对照要点”，这样能把公式语义和实现细节一一对上。
+
+## 论文内容速览（先读这段）
+- 论文任务：在目标域无标签、且不访问源数据的场景下做故障诊断迁移（SFDA）。
+- 论文主线：先做源域监督预训练，再在目标域进行伪标签生成、可靠性划分和分流优化。
+- 论文关键思想：不把所有伪标签一视同仁，而是把样本分成“可靠/不可靠”两路处理，降低错误伪标签带来的负迁移。
+- 与代码的总对应：`src_pretrain_RES_PU.py` 负责论文 3.3；`tar_adaptation_RES_PU.py` 负责论文 3.4；`loss.py/tools.py/text.py` 提供损失与增强、投票、补样等支撑模块。
 
 ## A. 源域预训练（论文 3.3）
+论文内容速览：
+- 对应论文 Section 3.3（源域监督学习阶段）。
+- 目标是训练出可迁移的源模型参数，后续在目标域只加载参数、不再使用源域数据。
+- 核心目标函数是源域分类损失（交叉熵），代码里还叠加了 `mix_train` 的混合训练损失以增强鲁棒性。
+
+对照要点：
+- 参数初始化和加载：`tools.read_model(args)`。
+- 优化目标：`final_classifier_loss`（由标准 CE 与 mix loss 组合）。
+- 阶段产物：验证集最优权重保存为 `source_*.pt` 与 `source_C.pt`，供目标域适配阶段加载。
+
 文件：`SDALR-main/src_pretrain_RES_PU.py`，函数：`train_source`
 ```python
 def train_source(args, dset_loaders):
@@ -149,6 +166,17 @@ def train_source(args, dset_loaders):
 ```
 
 ## B. 伪标签生成与可靠性划分（论文 3.4.1, Eq.(2)-(7)）
+论文内容速览：
+- 对应论文 Section 3.4.1，核心是“多视角预测 + 原型细化 + 一致性投票”来构建更可靠伪标签。
+- 论文里先对同一样本做多种变换得到多视角预测，再通过原型距离迭代修正，最后按一致性规则决定最终伪标签。
+- 无法稳定归类的样本会被标记为“不可靠”（代码中为 `-1`），在后续训练中走另一条优化路径。
+
+对照要点：
+- 多视角增强：`process_type = ["reverse", "mask", "shift", "none"]`。
+- 原型与距离更新：`initc -> cdist -> now_predictions` 的两轮迭代。
+- 不可靠样本标记：`now_predictions[close_samples_indices] = -1`。
+- 多视角投票融合：`tools.check_columns(prediction_bank)` 输出最终伪标签。
+
 文件：`SDALR-main/tar_adaptation_RES_PU.py`，函数：`obtain_label`
 ```python
 def obtain_label(loader, networks, args):
@@ -449,6 +477,17 @@ def kk(args, loader, result, networks, fea_bank, score_bank):
 ```
 
 ## C. 目标域训练主循环（论文 3.4.2-3.4.6）
+论文内容速览：
+- 对应论文 3.4 的联合优化阶段：伪标签监督、信息最大化、可靠/不可靠分流、聚合分离约束统一在一个训练循环内。
+- 训练并不是每个 batch 都重新打伪标签，而是按间隔更新 `mem_label`，降低开销并保持阶段稳定。
+- 论文强调“可靠样本强化判别，不可靠样本抑制过度自信”，代码通过 `non_mask` 分支实现。
+
+对照要点：
+- 伪标签刷新：`if iter_num % interval_iter == 0: mem_label = obtain_label(...)`。
+- 可靠样本筛选：`non_mask = mem_label[tar_idx] != -1`。
+- 总损失组合：`final_loss = combined_loss + add_loss + entropy_loss`。
+- 评估与最佳模型：按验证集准确率保存 `target_*.pt/target_C.pt`。
+
 文件：`SDALR-main/tar_adaptation_RES_PU.py`，函数：`train_target`
 ```python
 def train_target(args, dset_loaders, networks):
@@ -725,6 +764,16 @@ def train_target(args, dset_loaders, networks):
 ```
 
 ## D. 损失函数与混合训练
+论文内容速览：
+- 本节对应论文联合目标中的具体损失部件实现。
+- `Entropy` 提供熵项计算，用于可靠/不可靠样本分流下的信息论约束。
+- `mix_train` 通过时域混合与标签混合构造更难样本，提升分类边界的鲁棒性。
+
+对照要点：
+- 熵函数实现：`loss.py::Entropy`。
+- 标签平滑 CE：`loss.py::CrossEntropyLabelSmooth`。
+- 混合训练入口：`tools.py::mix_train`，在源域训练和目标域训练里都被调用。
+
 文件：`SDALR-main/loss.py`，函数：`Entropy`
 ```python
 def Entropy(input_):
@@ -813,6 +862,16 @@ class mix_train():
 ```
 
 ## E. 模型装配与主干网络
+论文内容速览：
+- 本节是论文方法落地的“网络工程层”：把特征提取器、瓶颈层、分类头拼接成可训练链路。
+- 代码支持不同 backbone（1D-ResNet 变体等），并统一成 `networks=[netF, netB, netC]` 结构。
+- 该结构直接对应论文中的“特征编码 + 分类决策”两阶段表征。
+
+对照要点：
+- 模型装配入口：`tools.read_model(args, model_path=None)`。
+- 主干网络定义：`network.py` 中 `ResBase`、`oneD_Meta_ACON`、`Bottleneck`、`feat_classifier`。
+- 迁移阶段权重加载：`read_model(..., model_path=...)` 读取源模型保存参数。
+
 文件：`SDALR-main/tools.py`，函数：`read_model`
 ```python
 def read_model(args, model_path=None):
@@ -888,8 +947,279 @@ class ResNet18_1D(nn.Module):
 ```
 
 ## F. 模块到代码的快速对应
+- 这一节可当“论文阅读索引”：先按论文模块定位，再跳到上面 A-E 对应完整代码。
 - MVP（多视角预测）: `obtain_label` + `process_inputs` + `check_columns`
 - PLSC（原型引导伪标签）: `obtain_label` 中 `initc/cdist/threshold`
 - URCL（可靠/不可靠分流）: `train_target` 中 `non_mask`、`classifier_loss`、`entropy_non_mask`
 - AaD（聚合与分离）: `train_target` 中 `add_loss = (feature_loss + K*neg_pred_loss)*aad_par`
 - 联合目标: `train_target` 中 `final_loss = combined_loss + add_loss + entropy_loss`
+
+## G. 超详细解读（论文语义 -> 代码执行）
+
+### G1. 整体训练时间线（按真实执行顺序）
+1. 源域阶段（`train_source`）：
+   - 使用有标签源域数据训练 `netF/netB/netC`。
+   - 通过验证集选最优权重，保存 `source_*.pt`、`source_C.pt`。
+2. 目标域初始化（`train_target` 开始）：
+   - 用 `read_model(..., model_path=source_logpt)` 加载源域最佳权重。
+   - 初始时网络有判别能力，但对目标域分布存在偏移。
+3. 目标域迭代训练：
+   - 周期性调用 `obtain_label` 更新目标样本伪标签和可靠性（`-1` 表示不可靠）。
+   - 在每个 batch 中按 `non_mask` 将可靠与不可靠样本分开。
+   - 组合三部分损失：分类监督 `classifier_loss` + 聚合分离 `add_loss` + 熵项 `entropy_loss`。
+4. 目标域验证与保存：
+   - 定期评估 `dset_loaders['val']`，刷新最优 `target_*.pt`、`target_C.pt`。
+   - 训练末尾加载最优模型，在目标测试集上给最终精度矩阵。
+
+### G2. 伪标签模块 `obtain_label` 的逐步语义（最关键）
+
+#### 第 1 步：多视角预测（MVP）
+- 代码：`process_type = ["reverse", "mask", "shift", "none"]`
+- 作用：同一样本生成 4 个“观测视角”，缓解单次预测偶然性。
+- 输出：
+  - `fea_bank`: 每个样本的特征向量（来自 `netF/netB` 输出）。
+  - `score_bank`: 分类器 softmax 输出（每类概率）。
+  - `label_bank`: 数据集真值标签（仅用于离线评估，不参与目标训练监督）。
+
+#### 第 2 步：原型细化（PLSC）
+- 初始化：`aff_bank = NP_score_bank`（以 soft 分配作为初始类归属权重）。
+- 原型更新：
+  - `initc = aff_bank.T.dot(NP_fea_bank) / (sum(aff_bank)+eps)`。
+  - 含义：每类原型 = 该类软权重加权平均特征。
+- 标签重估：
+  - `dd = cdist(NP_fea_bank, initc, args.distance)`。
+  - `now_predictions = argmin(dd)`（离哪个原型最近就临时归到哪一类）。
+- 可靠性筛选：
+  - `min_distances = dd.min(axis=1)`。
+  - `close_samples_indices = where(min_distances > threshold)`。
+  - 含义：离任何原型都不够近 -> 不可靠。
+- 迭代策略：
+  - 可靠样本用 one-hot 强分配；
+  - 不可靠样本保留 softmax 分配（避免错误硬标签放大）。
+  - 循环 2 次得到更稳定伪标签。
+
+#### 第 3 步：不可靠标记与多视角投票
+- 单视角内部：`now_predictions[close_samples_indices] = -1`。
+- 多视角融合：`tools.check_columns(prediction_bank)`。
+  - 若某类别在列内票数超过阈值（多数一致）则采用该类别；
+  - 否则置 `-1`。
+- 语义：只有跨增强视角“稳定一致”的样本才进入可靠集合。
+
+#### 第 4 步：类别补样（`text.kk`）
+- 背景：可靠样本筛后，类别数可能严重不均衡。
+- 处理：给样本少的类别做扩增（`reverse/shift`），拼回训练 loader。
+- 目标：减少后续分类损失被“多数类”主导的问题。
+
+### G3. 目标训练 `train_target` 中每个损失项的作用
+
+#### 1) `classifier_loss`（可靠样本监督）
+- 条件：仅对 `non_mask == True` 的样本计算。
+- 形式：标签平滑交叉熵（`CrossEntropyLabelSmooth`）。
+- 作用：让可靠伪标签提供可用监督信号，直接拉开决策边界。
+
+#### 2) `add_loss`（AaD 聚合与分离）
+- `feature_loss`：通常对应“类内更紧凑/局部一致性”趋势。
+- `neg_pred_loss`：抑制负类混淆，增强类间分离。
+- 组合：`add_loss = (feature_loss + K * neg_pred_loss) * aad_par`。
+- 作用：从特征空间结构层面补强，仅靠 CE 难以约束的几何关系。
+
+#### 3) `entropy_loss`（信息最大化 + 分流）
+- 可靠样本：`entropy_mask` 倾向最小化（输出更确定）。
+- 不可靠样本：`entropy_non_mask` 在总式中以负号进入，整体倾向提高其熵，抑制过度自信。
+- 类别平衡：`softmax_log_term` 对 batch 均值分布施加约束，避免预测坍塌到少数类。
+- 组合：`entropy_loss = entropy_mask - entropy_non_mask - softmax_log_term`。
+
+#### 4) 总目标
+- `final_loss = combined_loss + add_loss + entropy_loss`
+- 语义：同时优化“判别性（CE）+ 结构性（AaD）+ 不确定性管理（IM）”。
+
+### G4. 关键张量与形状（阅读代码时最容易卡住的点）
+- `inputs_test`: `[B, L]` 或 `[B, 1, L]`（1D 信号）。
+- `feature_test`: `[B, D]`（经过 `netF/netB` 后的特征）。
+- `outputs_test`: `[B, C]`（logits）。
+- `softmax_out`: `[B, C]`（类别概率）。
+- `mem_label`: `[N_train]`（全训练集缓存伪标签，取值 `0..C-1` 或 `-1`）。
+- `tar_idx`: 当前 batch 在整体目标训练集中的索引，用于查 `mem_label[tar_idx]`。
+- `non_mask`: `[B]` 的布尔向量，`True` 表示可靠样本。
+
+### G5. 公式到代码的精细映射（便于论文逐式核对）
+1. 多视角增强（Eq.(2)）：
+   - 代码入口：`process_inputs`；
+   - 代码调用：`obtain_bank(..., process_type)`。
+2. 原型估计（Eq.(3)）：
+   - 代码：`initc = aff_bank.T.dot(NP_fea_bank) / ...`。
+3. 样本到原型距离与重标注（Eq.(4)-(5)）：
+   - 代码：`dd = cdist(...)` + `argmin` + `threshold` 筛选。
+4. 多视角一致性决策（Eq.(6)-(7)）：
+   - 代码：`check_columns(prediction_bank)` 多数投票。
+5. 可靠/不可靠分流优化（3.4.2-3.4.6）：
+   - 代码：`non_mask` 分支 + `classifier_loss` + `entropy_loss` + `add_loss`。
+
+### G6. 为什么这套实现能降低负迁移（机制解释）
+- 传统自训练风险：错误高置信伪标签会被反复强化，导致模型偏差累积。
+- 本实现的抑制机制：
+  - 多视角一致性先过滤一次；
+  - 原型距离阈值再过滤一次；
+  - 训练时不可靠样本不进 CE，而走高熵约束；
+  - 类别均衡项与补样机制减少类塌陷。
+- 因而模型更新更依赖“稳定正确信号”，弱化“高置信错误信号”。
+
+### G7. 参数对行为的直接影响（调参优先级）
+- `threshold`（高优先级）：
+  - 大：更严格，可靠样本更少但更干净；
+  - 小：更宽松，样本更多但噪声更高。
+- `cls_par`：
+  - 大：更依赖伪标签监督；
+  - 小：更依赖结构/熵项，收敛会更慢但噪声鲁棒可能更好。
+- `ent_par`：
+  - 大：熵相关约束更强，能抑制过度自信但可能伤及可分性。
+- `aad_par`：
+  - 大：特征结构约束更强，类别边界可能更清晰，但过大可能训练不稳。
+- `epsilon/smooth`：
+  - 控制数值稳定与标签平滑强度，影响早期训练稳定性。
+
+### G8. 结果解读与排错清单（实操）
+1. 若 `-1` 比例过高：
+   - 先检查 `threshold` 是否过大；
+   - 再看增强是否过强导致跨视角不一致。
+2. 若准确率前期升、后期掉：
+   - 检查 `cls_par` 是否过大导致伪标签噪声被放大；
+   - 检查 `ent_par` 是否过小（对不可靠样本约束不够）。
+3. 若类别精度极不均衡：
+   - 检查 `kk` 补样后的类别计数；
+   - 检查 `softmax_mean` 分布是否长期偏向少数类别。
+4. 若训练震荡明显：
+   - 先降学习率或 `aad_par`；
+   - 确认 batch 内可靠样本数量不是长期过低。
+
+### G9. 建议的对照阅读路径（最省时间）
+1. 先读 `C` 节 `train_target`，理解总损失怎么拼起来。
+2. 回到 `B` 节 `obtain_label`，理解 `mem_label` 怎么来。
+3. 再读 `D` 节损失定义，确认每一项的符号和方向。
+4. 最后看 `A/E` 节，补齐预训练和模型装配细节。
+
+## H. 论文原文引用增补（按章节对照）
+
+> 说明：本节专门补“论文内容引用”，用于和上面的完整代码逐段对照阅读。引用以短句为主，后接中文解读与代码锚点。
+
+### H1. Abstract / Introduction 对照
+
+论文短引（原文）：
+- "Source-free domain adaptation ... has been gaining increasing attention."
+- "This paper proposes the source-free domain adaptation based on label reliability (SDALR) framework."
+- "incorrect pseudo labels can significantly impact model performance."
+
+中文解读：
+- 论文开宗明义：问题设置是 SFDA（只能用源模型、不能看源数据）。
+- 论文给出的核心改进点是“标签可靠性驱动”的目标域训练框架。
+- 论文明确指出伪标签噪声是关键痛点，因此后续模块都围绕“先筛可靠性，再分流优化”。
+
+代码锚点：
+- 框架主流程：`tar_adaptation_RES_PU.py` 的 `obtain_label` + `train_target`。
+- 噪声抑制机制：`non_mask` 分流与 `-1` 不可靠标记。
+
+### H2. Section 3.3（源域预训练）对照
+
+论文短引（原文）：
+- "The source model is pre-trained on the source domain data."
+- "the source model ... consisting of the feature extractor G and classifier H."
+
+中文解读：
+- 论文把源域阶段定义为“仅监督预训练”，输出可迁移参数（`G/H` 对应代码里的特征提取器与分类头）。
+- 目标域阶段不再访问源数据，只加载源域权重。
+
+代码锚点：
+- 训练与保存：`src_pretrain_RES_PU.py::train_source`。
+- 加载与迁移：`tools.py::read_model(model_path=...)`。
+
+### H3. Section 3.4.1 + Eq.(2)-(7)（伪标签与可靠性）对照
+
+论文短引（原文）：
+- "we use four sample transformations to augment the samples."
+- "The pseudo-label of the sample x is generated by Eq. (5)."
+- "A voting strategy based on consistency is used ..."
+- "samples with low confidence are assigned unreliable pseudo-labels."
+
+中文解读：
+- Eq.(2) 对应多视角增强：同一样本在不同变换下得到多次预测。
+- Eq.(3)-(5) 对应原型细化与距离重标注：用类原型约束伪标签，而不是只看单次 softmax 最大值。
+- Eq.(6)-(7) 对应一致性投票：跨视角一致才进入可靠集合。
+- 低可靠样本不强行打标签，而是置 `-1`。
+
+代码锚点：
+- 4 种变换：`obtain_label` 的 `process_type`。
+- 变换实现：`tools.py::process_inputs`。
+- 原型/距离：`initc`、`cdist`、`argmin`、`threshold`。
+- 一致性投票：`tools.py::check_columns`。
+
+### H4. Section 3.4.2（不可靠样本训练）对照
+
+论文短引（原文）：
+- "samples with low credibility are input into two objective functions."
+- "unreliable sample output maximization entropy objective function."
+
+中文解读：
+- 不可靠样本不参与伪标签 CE 监督。
+- 论文策略是提高不可靠样本输出不确定性，避免错误高置信预测被持续强化。
+
+代码锚点：
+- 不可靠分流：`non_mask = mem_label[tar_idx] != -1`。
+- 不可靠熵项：`entropy_non_mask = loss.Entropy(softmax_out[~non_mask]).mean()`。
+
+### H5. Section 3.4.3（可靠样本训练）对照
+
+论文短引（原文）：
+- "samples with high credibility are input into pseudo-label supervision objective function."
+- "aggregation and dispersion (AaD) objective function."
+
+中文解读：
+- 可靠样本走“伪标签监督 + 特征结构优化”双目标。
+- 论文中的 AaD 对应“类内聚合 + 类间分离”的特征空间几何约束。
+
+代码锚点：
+- 伪标签监督：`classifier_loss`（`CrossEntropyLabelSmooth`）。
+- AaD：`feature_loss`、`neg_pred_loss`、`add_loss`。
+
+### H6. Section 3.4.4（联合目标）对照
+
+论文短引（原文）：
+- "global objective function can be expressed as ..."
+- "The objective function updates model by Eq. (15)."
+
+中文解读：
+- 论文把可靠/不可靠两路目标统一成总损失，单次反传联合更新参数。
+- 代码中对应 `final_loss` 的三项组合并执行 `backward + step`。
+
+代码锚点：
+- 总损失：`final_loss = combined_loss + add_loss + entropy_loss`。
+- 参数更新：`final_loss.backward(); optimizer.step()`。
+
+### H7. 实验与结论引用增补（Section 4/5）
+
+论文短引（原文）：
+- "the average accuracy of SDALR on the PU dataset is 78.13% ..."
+- "improves by 4.03% over the second-best method."
+- "the average accuracy of SDALR ... on the JNU dataset is 93.10% ..."
+- "improves by 1.92% over the second-best method."
+
+中文解读：
+- 论文报告在 PU/JNU 两套数据上都超过对比方法，且在 PU 上优势更明显。
+- 这与方法定位一致：当跨域偏移较大、伪标签噪声更显著时，可靠性分流机制收益更大。
+
+补充到代码阅读的意义：
+- 你在看 `obtain_label` 与 `train_target` 时，可以把论文的性能提升归因回三个具体实现点：
+  1. 多视角一致性伪标签（降低伪标签方差）
+  2. `-1` 不可靠分流（降低错误监督）
+  3. AaD + 熵项联合（提升结构判别性与泛化）
+
+### H8. 一页式“论文句子 -> 代码变量”速查
+
+| 论文句子关键词 | 代码变量/函数 |
+|---|---|
+| sample transformations | `process_type`、`process_inputs` |
+| prototype / distance | `initc`、`cdist`、`min_distances` |
+| reliability / confidence | `threshold`、`close_samples_indices`、`-1` |
+| consistency voting | `prediction_bank`、`check_columns` |
+| low credibility objective | `entropy_non_mask` |
+| high credibility objective | `classifier_loss`、`add_loss` |
+| global objective | `final_loss` |

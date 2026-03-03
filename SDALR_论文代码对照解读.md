@@ -21,10 +21,23 @@
 - 入口：`SDALR-main/src_pretrain_RES_PU.py:21` 的 `train_source`
 - 入口：`SDALR-main/src_pretrain_RES_JNU.py`（同构）
 
-核心逻辑：
-- 构建模型：`SDALR-main/tools.py:449` `read_model`
-- 监督训练：`CrossEntropyLoss` + 可选 CutMix（`tools.mix_train`）
-- 保存源模型参数：`source_1.pt/source_2.pt/source_C.pt`
+代码摘录（源域监督训练 + 保存最优模型）：
+
+```python
+# src_pretrain_RES_PU.py
+mix_classifier_losss = mix_train(args, networks, inputs_source, labels_source)
+...
+outputs_source = networks[-1](feature_src)
+classifier_losss = torch.nn.CrossEntropyLoss(reduction='none')(outputs_source, labels_source)
+...
+final_classifier_loss.backward()
+optimizer.step()
+...
+if acc_s_te >= acc_init:
+    for idx, net in enumerate(networks[:-1], start=1):
+        torch.save(net.state_dict(), osp.join(args.output_src_logpt, f"source_{idx}.pt"))
+    torch.save(networks[-1].state_dict(), osp.join(args.output_src_logpt, "source_C.pt"))
+```
 
 对应论文：
 - 源域交叉熵目标（Section 3.3, Eq.(1)）
@@ -35,14 +48,25 @@
 - 入口：`SDALR-main/tar_adaptation_RES_JNU.py:125`（同构）
 - 批量实验脚本：`SDALR-main/choose_s_t_PU.sh`、`SDALR-main/choose_s_t_JNU.sh`
 
-单次目标域迭代逻辑：
-1. 周期性刷新伪标签（`obtain_label`）。
-2. 过滤 `-1`（不可靠）样本，不进入伪标签 CE。
-3. 计算三大损失并求和：
-   - `combined_loss`（伪标签监督相关）
-   - `entropy_loss`（可靠/不可靠分流熵项）
-   - `add_loss`（特征聚合/分离，AaD）
-4. `final_loss` 反向传播更新目标模型。
+代码摘录（目标域主循环骨架）：
+
+```python
+# tar_adaptation_RES_PU.py
+if iter_num % interval_iter == 0:
+    mem_label, loader, fea_bank, score_bank = obtain_label(dset_loaders["train"], networks, args)
+    mem_label = torch.from_numpy(mem_label).cuda()
+    iter_test = iter(loader)
+
+inputs_test, _, tar_idx = next(iter_test)
+non_mask = mem_label[tar_idx] != -1
+...
+combined_loss = ...
+entropy_loss = ...
+add_loss = ...
+final_loss = combined_loss + add_loss + entropy_loss
+final_loss.backward()
+optimizer.step()
+```
 
 ---
 
@@ -58,78 +82,184 @@
 ### 对应关系
 
 1. **数据增强（Eq.(2)）**
-- 论文说：对每个目标样本做多种增强再预测。
-- 代码：`process_type = ["reverse", "mask", "shift", "none"]`
-  - `reverse` 翻转
-  - `mask` 随机置零
-  - `shift` 循环位移
-  - `none` 原样
+
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / obtain_label
+process_type = ["reverse", "mask", "shift", "none"]
+for i in range(len(process_type)):
+    fea_bank, label_bank, score_bank = tools.obtain_bank(loader, networks, args, process_type[i])
+```
+
+```python
+# tools.py / process_inputs
+if process_type == "reverse":
+    inputs = torch.flip(inputs, dims=[-1])
+elif process_type == "mask":
+    mask_indices = np.random.choice(length, mask_size, replace=False)
+    inputs[..., mask_indices] = 0
+elif process_type == "shift":
+    inputs = torch.roll(inputs, shifts=shift_amount, dims=-1)
+```
 
 2. **原型计算 + 距离筛选（Eq.(3)-(5)）**
-- 代码在 `obtain_label`：
-  - 从 `score_bank` 与 `fea_bank` 算类别原型 `initc`
-  - `cdist(..., args.distance)` 计算样本到原型距离
-  - `min_distance > threshold` 的样本标记为不可靠
+
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / obtain_label
+aff_bank = NP_score_bank
+for _ in range(2):
+    initc = aff_bank.T.dot(NP_fea_bank) / (1e-8 + aff_bank.sum(axis=0)[:, None])
+    dd = cdist(NP_fea_bank, initc, args.distance)
+    now_predictions = dd.argmin(axis=1)
+    min_distances = dd.min(axis=1)
+    close_samples_indices = np.where(min_distances > args.threshold)[0]
+    aff_bank = np.eye(K)[now_predictions]
+    aff_bank[close_samples_indices] = NP_score_bank[close_samples_indices]
+
+now_predictions[close_samples_indices] = -1
+prediction_bank[i] = now_predictions
+```
 
 3. **投票融合（Eq.(6)-(7)）**
-- 代码：`prediction_bank[i] = now_predictions`
-- 聚合：`tools.check_columns(prediction_bank)`
-  - 多数票通过 -> 伪标签
-  - 无多数 -> `-1`（不可靠）
 
-4. **类别平衡补样（论文算法中的 additional samples）**
-- 代码：`SDALR-main/text.py:13` `kk`
-- 逻辑：对少样本类别做随机增强补样，缓解伪标签类别不均衡。
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py
+result = tools.check_columns(prediction_bank)
+```
+
+```python
+# tools.py / check_columns
+threshold = num_rows // 2
+for i in range(num_cols):
+    column = arr[:, i]
+    counts = Counter(column)
+    found = False
+    for num, count in counts.items():
+        if count > threshold:
+            result[i] = num
+            found = True
+            break
+    if not found:
+        result[i] = -1
+```
+
+4. **类别平衡补样（additional samples）**
+
+代码摘录：
+
+```python
+# text.py / kk
+counts_dict = dict(zip(*np.unique(result, return_counts=True)))
+counts_dict.pop(-1, None)
+counts_dict = {key: max(counts_dict.values()) - value for key, value in counts_dict.items()}
+...
+process_types = ['reverse', 'shift']
+...
+new_data.append(tools.process_inputs(torch.stack(samples), process_type))
+...
+result = np.concatenate((result, np.array(new_label)))
+dataset = data_list.ClearDataList_idx(datas, result)
+loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=True, num_workers=args.worker, drop_last=False)
+```
 
 ---
 
-## 3.2 可靠样本监督与信息最大化（论文 3.4.4 + SHOT 风格）
+## 3.2 可靠样本监督与信息最大化（论文 3.4.4）
 
 代码位置：
 - `SDALR-main/tar_adaptation_RES_PU.py` 中 `train_target`
 
-对应项：
-
 1. **伪标签监督 CE（可靠样本）**
-- 代码：`classifier_loss = CrossEntropyLabelSmooth(...)(outputs_test[non_mask], labels_test[non_mask])`
-- `non_mask = mem_label[tar_idx] != -1`
-- 权重参数：`--cls_par`
+
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / train_target
+non_mask = mem_label[tar_idx] != -1
+...
+if args.cls_par > 0:
+    classifier_loss = loss.CrossEntropyLabelSmooth(
+        num_classes=args.class_num,
+        epsilon=args.smooth,
+        reduction=False
+    )(outputs_test[non_mask], labels_test[non_mask]) * args.cls_par
+    classifier_loss *= args.cls_par
+else:
+    classifier_loss = torch.tensor([0.0]).cuda()
+```
 
 2. **信息最大化项（IM）**
-- 代码中的实现形式：
-  - 可靠样本熵：`entropy_mask`
-  - 不可靠样本熵：`entropy_non_mask`
-  - 全局类别平衡：`softmax_log_term`
-  - 组合：`entropy_loss = entropy_mask - entropy_non_mask - softmax_log_term`
-- 权重参数：`--ent_par`
+
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / train_target
+if (~non_mask).any():
+    entropy_non_mask = loss.Entropy(softmax_out[~non_mask]).mean()
+else:
+    entropy_non_mask = 0.0
+
+if non_mask.any():
+    entropy_mask = loss.Entropy(softmax_out[non_mask]).mean()
+    softmax_mean = torch.clamp(softmax_out[non_mask].mean(dim=0), min=args.epsilon)
+    softmax_log_term = (-softmax_mean * torch.log(softmax_mean + args.epsilon)).sum()
+else:
+    entropy_mask = 0.0
+    softmax_log_term = 0.0
+
+entropy_loss = entropy_mask - entropy_non_mask - softmax_log_term
+entropy_loss *= args.ent_par
+```
 
 说明：
-- 代码把“可靠最小熵 + 全局多样性 + 不可靠处理”组合在一个 `entropy_loss` 里实现，和论文中的分项符号写法是同一思想的工程化版本。
+- 代码把“可靠最小熵 + 全局类别均衡 + 不可靠熵项”合并成 `entropy_loss` 来实现。
 
 ---
 
 ## 3.3 不可靠样本熵最大化（论文 3.4.3, Eq.(10)）
 
-代码位置：
-- `train_target` 中 `entropy_non_mask = loss.Entropy(softmax_out[~non_mask]).mean()`
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / train_target
+non_mask = mem_label[tar_idx] != -1
+...
+entropy_non_mask = loss.Entropy(softmax_out[~non_mask]).mean()
+```
 
 对应关系：
-- 论文：不可靠样本应避免被强行推向错误高置信类别。
-- 代码：不可靠样本不进 CE，通过熵项参与优化，降低分类偏置与负迁移影响。
+- 不可靠样本不进入伪标签 CE，而通过熵项参与优化，降低错误高置信伪标签风险。
 
 ---
 
 ## 3.4 特征聚合/分离约束（论文 3.4.5, Eq.(14), AaD）
 
-代码位置：
-- `SDALR-main/tar_adaptation_RES_PU.py` `train_target` 的 `add_loss` 段
+代码摘录：
 
-实现细节：
-1. 只使用可靠样本（`labels_test != -1`）。
-2. 同标签样本对 -> 相似度求和 -> 负号成“聚合损失”。
-3. 异标签样本对 -> 相似度求和 -> 作为“分离项”。
-4. 最终：
-   - `add_loss = (feature_loss + args.K * neg_pred_loss) * args.aad_par`
+```python
+# tar_adaptation_RES_PU.py / train_target
+valid_mask = labels_test != -1
+valid_features = features_test[valid_mask]
+valid_labels = labels_test[valid_mask]
+output_features = F.normalize(valid_features)
+
+same_label_mask = (valid_labels.unsqueeze(0) == valid_labels.unsqueeze(1)).float()
+same_label_mask.fill_diagonal_(0)
+...
+feature_loss = -non_zero_sums.mean() if non_zero_sums.numel() > 0 else torch.tensor(0.0, device=same_label_similarities.device)
+
+neg_mask = 1 - same_label_mask
+neg_mask.fill_diagonal_(0)
+...
+neg_pred_loss = non_zero_neg_sums.mean() if non_zero_neg_sums.numel() > 0 else torch.tensor(0.0, device=output_features.device)
+
+add_loss = (feature_loss + args.K * neg_pred_loss) * args.aad_par
+```
 
 参数映射：
 - 论文中背景抑制系数 `beta` -> 代码中的 `--K`（默认 0.6）
@@ -139,15 +269,25 @@
 
 ## 3.5 总目标函数（论文 3.4.6, Eq.(15)）
 
-代码位置：
-- `final_loss = combined_loss + add_loss + entropy_loss`
+代码摘录：
+
+```python
+# tar_adaptation_RES_PU.py / train_target
+mix_loss = mix_train(args, networks, inputs_test[non_mask], labels_test[non_mask])
+...
+combined_loss = torch.mean(
+    torch.cat([loss for loss in [mix_loss, classifier_loss] if torch.mean(loss) > 0])
+)
+...
+final_loss = combined_loss + add_loss + entropy_loss
+final_loss.backward()
+optimizer.step()
+```
 
 对应关系：
 - `combined_loss`：可靠样本伪标签监督（含可选 mix）
 - `add_loss`：特征聚合/分离
 - `entropy_loss`：可靠/不可靠熵与全局类别多样性
-
-这就是论文“联合优化”的落地代码版本。
 
 ---
 
@@ -157,53 +297,96 @@
 - 主干：`SDALR-main/model.py:28` `ResNet18_1D`
 - 组网：`SDALR-main/tools.py:449` `read_model`
 
-对应关系：
-- 论文中的 `G`（特征提取器） -> `ResNet18_1D`
-- 论文中的 `F`（分类头） -> `feat_classifier`
-- 中间瓶颈层（可选） -> `feat_bootleneck`
+代码摘录：
 
-说明：
-- `network.py` 里也有 2D ResNet/Transformer 备选，但当前默认走 `model.py` 的 1D ResNet18。
+```python
+# model.py
+class ResNet18_1D(nn.Module):
+    def __init__(self, in_channels, dropout=0.1):
+        ...
+        self.conv1 = nn.Conv1d(in_channels, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        self.layer1 = self._make_layer(64, 2, stride=1)
+        self.layer2 = self._make_layer(128, 2, stride=2)
+        self.layer3 = self._make_layer(256, 2, stride=2)
+        self.layer4 = self._make_layer(512, 2, stride=2)
+        self.avg_pool = nn.AdaptiveAvgPool1d(1)
+
+    def forward(self, x):
+        if x.dim() == 2:
+            x = x.unsqueeze(1)
+        ...
+        out = self.avg_pool(out)
+        out = out.view(out.size(0), -1)
+        return out
+```
+
+```python
+# tools.py / read_model
+netF = model.ResNet18_1D(in_channels=1).cuda()
+if args.layer != "None":
+    netB = network.feat_bootleneck(...).cuda()
+    netC = network.feat_classifier(...).cuda()
+    networks = [netF, netB, netC]
+else:
+    netC = network.feat_classifier(...).cuda()
+    networks = [netF, netC]
+```
 
 ---
 
 ## 5. 参数与论文符号对照（最常用）
 
-- `--threshold`：伪标签可靠性阈值（论文的阈值参数，README 也强调这个参数影响大）
+代码摘录（参数定义）：
+
+```python
+# tar_adaptation_RES_PU.py
+parser.add_argument('--threshold', type=float, default=0.4)
+parser.add_argument('--cls_par', type=float, default=1)
+parser.add_argument('--ent_par', type=float, default=1)
+parser.add_argument('--aad_par', type=float, default=1)
+parser.add_argument('--K', type=float, default=0.6)
+parser.add_argument('--mix', type=float, default=0)
+```
+
+```bash
+# choose_s_t_PU.sh
+parameters["lr"]="0.0005"
+parameters["threshold"]="0.4"
+parameters["K"]="0.6"
+```
+
+对应：
+- `--threshold`：伪标签可靠性阈值
 - `--cls_par`：可靠伪标签监督强度
 - `--ent_par`：熵相关约束权重
-- `--aad_par`：聚合/分离（AaD）损失权重
-- `--K`：异类分离项系数（论文里固定为 0.6）
-- `--mix`：CutMix 使用强度（增强可靠样本监督）
-
-脚本默认：
-- `choose_s_t_PU.sh` 里常见组合是 `threshold=0.4, K=0.6, lr=0.0005`
+- `--aad_par`：AaD 损失权重
+- `--K`：异类分离项系数
+- `--mix`：CutMix 强度
 
 ---
 
 ## 6. 你可以怎么快速“跑通并理解”
 
-1. 先看源域训练日志（`weight/.../Source-源域/log&pt/.../log_xxx.txt`）：理解预训练精度。
-2. 再看目标域日志（`Target-目标域/log&pt/.../log_xxx.txt`）：重点看
+1. 先看源域日志（`Source-源域/log&pt/.../log_xxx.txt`），确认源模型基线。
+2. 再看目标域日志（`Target-目标域/log&pt/.../log_xxx.txt`），重点看：
    - 投票前/后过滤率
-   - `-1` 样本数量
+   - `-1` 样本比例
    - 伪标签准确率变化
-3. 再对照损失：`c_Loss/e_Loss/Aad_Loss` 三项的变化。
-4. 最后看 t-SNE 图（`Picture-特征图`）验证聚合/分离是否生效。
+3. 对照训练打印：`c_Loss / e_Loss / Aad_Loss`。
+4. 最后看 `Picture-特征图` 的 t-SNE 验证聚合/分离是否生效。
 
 ---
 
 ## 7. 一句话结论
 
-这套代码与论文主线是对齐的：
-- 用 **多增强+投票** 做更稳的伪标签可靠性划分；
-- **可靠样本** 做伪标签监督与结构对齐；
-- **不可靠样本** 用熵最大化抑制负迁移；
-- 再用 **聚合/分离损失（AaD）** 显式平衡可分性和多样性，最终联合优化目标模型。
+这套代码与论文主线对齐：
+- 用 **多增强 + 投票** 提升伪标签可靠性；
+- 用 **可靠/不可靠分流** 降低错误伪标签带来的负迁移；
+- 再用 **AaD** 提高类内紧凑与类间分离，最终联合优化目标域模型。
 
 ---
 
 ## 8. 备注（关于论文版本）
 
 - 你本地文件是 `2503.08749v1.pdf`。
-- 我在对照时使用了同一篇 arXiv 条目 `2503.08749v1` 的 HTML 版本辅助定位方法章节与公式编号（Section 3.4, Eq.(2)-(15)）。
+- 本文档的公式编号对应 `arXiv:2503.08749v1` 的方法章节（Section 3.4, Eq.(2)-(15)）。

@@ -1,4 +1,4 @@
-# SDALR 论文代码对照解读（完全无省略号版）
+# SDALR 论文代码对照解读
 
 ## 说明
 - 本文档把论文核心模块对应到源码中的关键函数，并直接贴出函数完整代码（不使用省略写法）。
@@ -7,15 +7,22 @@
 
 ## 论文内容速览（先读这段）
 - 论文任务：在目标域无标签、且不访问源数据的场景下做故障诊断迁移（SFDA）。
+- EN: Task setting is source-free domain adaptation (SFDA) for fault diagnosis, where target data are unlabeled and source data are inaccessible.
 - 论文主线：先做源域监督预训练，再在目标域进行伪标签生成、可靠性划分和分流优化。
+- EN: The pipeline first pretrains on the labeled source domain, then performs pseudo-label generation, reliability partitioning, and split optimization on the target domain.
 - 论文关键思想：不把所有伪标签一视同仁，而是把样本分成“可靠/不可靠”两路处理，降低错误伪标签带来的负迁移。
+- EN: The key idea is reliability-aware learning: reliable and unreliable pseudo-labeled samples are optimized with different objectives to reduce negative transfer.
 - 与代码的总对应：`src_pretrain_RES_PU.py` 负责论文 3.3；`tar_adaptation_RES_PU.py` 负责论文 3.4；`loss.py/tools.py/text.py` 提供损失与增强、投票、补样等支撑模块。
+- EN: Code mapping: Section 3.3 is implemented in `src_pretrain_RES_PU.py`; Section 3.4 in `tar_adaptation_RES_PU.py`; supporting components are in `loss.py`, `tools.py`, and `text.py`.
 
 ## A. 源域预训练（论文 3.3）
 论文内容速览：
 - 对应论文 Section 3.3（源域监督学习阶段）。
+- EN: This part corresponds to Section 3.3, the supervised source-domain pretraining stage.
 - 目标是训练出可迁移的源模型参数，后续在目标域只加载参数、不再使用源域数据。
+- EN: The objective is to obtain transferable source parameters; target adaptation only loads source weights without accessing source samples.
 - 核心目标函数是源域分类损失（交叉熵），代码里还叠加了 `mix_train` 的混合训练损失以增强鲁棒性。
+- EN: The core objective is source-domain classification loss (cross-entropy), with additional `mix_train` augmentation loss for robustness.
 
 对照要点：
 - 参数初始化和加载：`tools.read_model(args)`。
@@ -168,8 +175,11 @@ def train_source(args, dset_loaders):
 ## B. 伪标签生成与可靠性划分（论文 3.4.1, Eq.(2)-(7)）
 论文内容速览：
 - 对应论文 Section 3.4.1，核心是“多视角预测 + 原型细化 + 一致性投票”来构建更可靠伪标签。
+- EN: This matches Section 3.4.1, where reliable pseudo labels are built via multi-view prediction, prototype refinement, and consistency voting.
 - 论文里先对同一样本做多种变换得到多视角预测，再通过原型距离迭代修正，最后按一致性规则决定最终伪标签。
+- EN: Each sample is transformed into multiple views, refined iteratively with prototype distances, and finalized by consistency-based voting.
 - 无法稳定归类的样本会被标记为“不可靠”（代码中为 `-1`），在后续训练中走另一条优化路径。
+- EN: Samples that cannot be stably assigned are marked unreliable (`-1`) and optimized with a separate objective path later.
 
 对照要点：
 - 多视角增强：`process_type = ["reverse", "mask", "shift", "none"]`。
@@ -479,8 +489,11 @@ def kk(args, loader, result, networks, fea_bank, score_bank):
 ## C. 目标域训练主循环（论文 3.4.2-3.4.6）
 论文内容速览：
 - 对应论文 3.4 的联合优化阶段：伪标签监督、信息最大化、可靠/不可靠分流、聚合分离约束统一在一个训练循环内。
+- EN: This is the joint optimization stage in Section 3.4, combining pseudo-label supervision, information maximization, reliability splitting, and aggregation-dispersion constraints.
 - 训练并不是每个 batch 都重新打伪标签，而是按间隔更新 `mem_label`，降低开销并保持阶段稳定。
+- EN: Pseudo labels are refreshed periodically (not every batch) through `mem_label`, balancing computational cost and training stability.
 - 论文强调“可靠样本强化判别，不可靠样本抑制过度自信”，代码通过 `non_mask` 分支实现。
+- EN: The paper stresses discriminative learning on reliable samples and confidence suppression on unreliable samples, implemented by the `non_mask` branch.
 
 对照要点：
 - 伪标签刷新：`if iter_num % interval_iter == 0: mem_label = obtain_label(...)`。
@@ -766,8 +779,11 @@ def train_target(args, dset_loaders, networks):
 ## D. 损失函数与混合训练
 论文内容速览：
 - 本节对应论文联合目标中的具体损失部件实现。
+- EN: This section implements the concrete loss components of the paper's joint objective.
 - `Entropy` 提供熵项计算，用于可靠/不可靠样本分流下的信息论约束。
+- EN: `Entropy` computes the entropy-based regularization term used under the reliable/unreliable split.
 - `mix_train` 通过时域混合与标签混合构造更难样本，提升分类边界的鲁棒性。
+- EN: `mix_train` builds harder examples via temporal and label mixing, improving decision-boundary robustness.
 
 对照要点：
 - 熵函数实现：`loss.py::Entropy`。
@@ -864,8 +880,11 @@ class mix_train():
 ## E. 模型装配与主干网络
 论文内容速览：
 - 本节是论文方法落地的“网络工程层”：把特征提取器、瓶颈层、分类头拼接成可训练链路。
+- EN: This section is the engineering layer of the method, composing feature extractor, bottleneck, and classifier into a trainable pipeline.
 - 代码支持不同 backbone（1D-ResNet 变体等），并统一成 `networks=[netF, netB, netC]` 结构。
+- EN: The implementation supports different backbones (e.g., 1D-ResNet variants) and unifies them as `networks=[netF, netB, netC]`.
 - 该结构直接对应论文中的“特征编码 + 分类决策”两阶段表征。
+- EN: This structure directly corresponds to the paper's two-stage representation: feature encoding plus classification decision.
 
 对照要点：
 - 模型装配入口：`tools.read_model(args, model_path=None)`。
